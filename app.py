@@ -75,7 +75,7 @@ def handle_image(event):
         image = PIL.Image.open(io.BytesIO(bytes(image_bytes)))
 
         # Gemini Flash で分析
-        model = genai.GenerativeModel('gemini-1.5-flash')
+        model = genai.GenerativeModel('gemini-2.0-flash')
         response = model.generate_content([ANALYSIS_PROMPT, image])
         result = response.text
 
@@ -103,7 +103,7 @@ def handle_text(event):
         if state.get('phase') == 'asking_last_used':
             # 「いつ使った？」への返答を受け取った
             item = state.get('item', 'そのアイテム')
-            model = genai.GenerativeModel('gemini-1.5-flash')
+            model = genai.GenerativeModel('gemini-2.0-flash')
             prompt = f"""ユーザーが「{item}」を最後に使ったのは「{text}」とのことです。
 これを踏まえて、捨てる／残すの最終判断を短く明るく伝えてください。
 - 1年以上前 → 「捨てましょう！使っていないなら手放す勇気を💪」
