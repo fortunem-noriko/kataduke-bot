@@ -1,5 +1,4 @@
 import os
-import io
 from flask import Flask, request, abort
 from linebot.v3 import WebhookHandler
 from linebot.v3.exceptions import InvalidSignatureError
@@ -23,9 +22,16 @@ app = Flask(__name__)
 
 configuration = Configuration(access_token=os.environ['LINE_CHANNEL_ACCESS_TOKEN'])
 handler = WebhookHandler(os.environ['LINE_CHANNEL_SECRET'])
-google_client = google_genai.Client(api_key=os.environ['GEMINI_API_KEY'])
 
-GEMINI_MODEL = 'gemini-1.5-flash'
+# タイムアウトを25秒に設定（LINEのWebhook 30秒制限に対応）
+google_client = google_genai.Client(
+    api_key=os.environ['GEMINI_API_KEY'],
+    http_options=genai_types.HttpOptions(timeout=25),  # 秒単位
+)
+
+# 2026年無料枠: 1,500回/日, 15 RPM, マルチモーダル対応
+# 代替: 'gemini-2.5-flash'（新しいが TPM が少ない）
+GEMINI_MODEL = 'gemini-2.0-flash'
 
 # ユーザーごとの会話状態をメモリで管理
 user_states = {}
@@ -73,21 +79,24 @@ def handle_image(event):
         blob_api = MessagingApiBlob(api_client)
 
         # LINEから画像を取得
-        image_bytes = bytes(blob_api.get_message_content(event.message.id))
-
-        # Gemini Flash で分析
-        response = google_client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=[
-                ANALYSIS_PROMPT,
-                genai_types.Part.from_bytes(data=image_bytes, mime_type='image/jpeg')
-            ]
-        )
-        result = response.text
-
-        # ユーザー状態をリセット
+        content = blob_api.get_message_content(event.message.id)
+        image_bytes = bytes(content) if not isinstance(content, bytes) else content
         user_id = getattr(event.source, 'user_id', 'unknown')
-        user_states[user_id] = {'phase': 'analyzed'}
+
+        try:
+            # Gemini Flash で分析
+            response = google_client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=[
+                    ANALYSIS_PROMPT,
+                    genai_types.Part.from_bytes(data=image_bytes, mime_type='image/jpeg')
+                ]
+            )
+            result = response.text
+            user_states[user_id] = {'phase': 'analyzed'}
+        except Exception as e:
+            result = f"⚠️ 分析中にエラーが発生しました。もう一度写真を送ってみてください！\n（エラー: {str(e)[:100]}）"
+            user_states[user_id] = {}
 
         line_bot_api.reply_message(
             ReplyMessageRequest(
@@ -115,11 +124,14 @@ def handle_text(event):
 - 6ヶ月〜1年前 → 「捨てどきかもしれません...もう一度考えてみて！」
 - 最近（6ヶ月以内） → 「それは残してOKです！ちゃんと使ってますね✅」
 背中を押すトーンで、2〜3文で。"""
-            response = google_client.models.generate_content(
-                model=GEMINI_MODEL,
-                contents=prompt
-            )
-            reply = response.text
+            try:
+                response = google_client.models.generate_content(
+                    model=GEMINI_MODEL,
+                    contents=prompt
+                )
+                reply = response.text
+            except Exception as e:
+                reply = "⚠️ エラーが発生しました。もう一度試してください！"
             user_states[user_id] = {}
 
         elif any(kw in text for kw in ['捨てたくない', '残したい', 'やっぱりいる', 'これはいる', '待って', 'えっ']):
