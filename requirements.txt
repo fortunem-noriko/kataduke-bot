@@ -1,0 +1,5 @@
+flask
+line-bot-sdk>=3.5.0
+google-generativeai
+Pillow
+gunicorn
