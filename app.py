@@ -16,14 +16,16 @@ from linebot.v3.webhooks import (
     TextMessageContent,
     ImageMessageContent,
 )
-import google.generativeai as genai
-import PIL.Image
+from google import genai as google_genai
+from google.genai import types as genai_types
 
 app = Flask(__name__)
 
 configuration = Configuration(access_token=os.environ['LINE_CHANNEL_ACCESS_TOKEN'])
 handler = WebhookHandler(os.environ['LINE_CHANNEL_SECRET'])
-genai.configure(api_key=os.environ['GEMINI_API_KEY'])
+google_client = google_genai.Client(api_key=os.environ['GEMINI_API_KEY'])
+
+GEMINI_MODEL = 'gemini-1.5-flash'
 
 # ユーザーごとの会話状態をメモリで管理
 user_states = {}
@@ -50,7 +52,7 @@ ANALYSIS_PROMPT = """あなたは断捨離の専門家AIです。
 
 最後に断捨離の背中を押す一言を添えてください。
 
-捨てたいものがあれば「○○は捨てたくない」と送ってください！"""
+捨てたくないものがあれば「○○は捨てたくない」と送ってください！"""
 
 
 @app.route("/callback", methods=['POST'])
@@ -71,12 +73,16 @@ def handle_image(event):
         blob_api = MessagingApiBlob(api_client)
 
         # LINEから画像を取得
-        image_bytes = blob_api.get_message_content(event.message.id)
-        image = PIL.Image.open(io.BytesIO(bytes(image_bytes)))
+        image_bytes = bytes(blob_api.get_message_content(event.message.id))
 
         # Gemini Flash で分析
-        model = genai.GenerativeModel('gemini-2.0-flash')
-        response = model.generate_content([ANALYSIS_PROMPT, image])
+        response = google_client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=[
+                ANALYSIS_PROMPT,
+                genai_types.Part.from_bytes(data=image_bytes, mime_type='image/jpeg')
+            ]
+        )
         result = response.text
 
         # ユーザー状態をリセット
@@ -103,19 +109,20 @@ def handle_text(event):
         if state.get('phase') == 'asking_last_used':
             # 「いつ使った？」への返答を受け取った
             item = state.get('item', 'そのアイテム')
-            model = genai.GenerativeModel('gemini-2.0-flash')
             prompt = f"""ユーザーが「{item}」を最後に使ったのは「{text}」とのことです。
 これを踏まえて、捨てる／残すの最終判断を短く明るく伝えてください。
 - 1年以上前 → 「捨てましょう！使っていないなら手放す勇気を💪」
 - 6ヶ月〜1年前 → 「捨てどきかもしれません...もう一度考えてみて！」
 - 最近（6ヶ月以内） → 「それは残してOKです！ちゃんと使ってますね✅」
 背中を押すトーンで、2〜3文で。"""
-            response = model.generate_content(prompt)
+            response = google_client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=prompt
+            )
             reply = response.text
             user_states[user_id] = {}
 
         elif any(kw in text for kw in ['捨てたくない', '残したい', 'やっぱりいる', 'これはいる', '待って', 'えっ']):
-            # 捨てたくない反応が来た
             reply = "そうですか！✋\nそのアイテムを最後に使ったのはいつですか？\n（例：「去年の夏」「先週」など）"
             user_states[user_id] = {'phase': 'asking_last_used', 'item': text}
 
