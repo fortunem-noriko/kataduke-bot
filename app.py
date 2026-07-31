@@ -1,4 +1,5 @@
 import os
+import threading
 from flask import Flask, request, abort
 from linebot.v3 import WebhookHandler
 from linebot.v3.exceptions import InvalidSignatureError
@@ -7,6 +8,7 @@ from linebot.v3.messaging import (
     ApiClient,
     MessagingApi,
     MessagingApiBlob,
+    PushMessageRequest,
     ReplyMessageRequest,
     TextMessage,
 )
@@ -22,15 +24,8 @@ app = Flask(__name__)
 
 configuration = Configuration(access_token=os.environ['LINE_CHANNEL_ACCESS_TOKEN'])
 handler = WebhookHandler(os.environ['LINE_CHANNEL_SECRET'])
+google_client = google_genai.Client(api_key=os.environ['GEMINI_API_KEY'])
 
-# タイムアウトを25秒に設定（LINEのWebhook 30秒制限に対応）
-google_client = google_genai.Client(
-    api_key=os.environ['GEMINI_API_KEY'],
-    http_options=genai_types.HttpOptions(timeout=25),  # 秒単位
-)
-
-# 2026年無料枠: 1,500回/日, 15 RPM, マルチモーダル対応
-# 代替: 'gemini-2.5-flash'（新しいが TPM が少ない）
 GEMINI_MODEL = 'gemini-2.0-flash'
 
 # ユーザーごとの会話状態をメモリで管理
@@ -72,38 +67,51 @@ def callback():
     return 'OK'
 
 
-@handler.add(MessageEvent, message=ImageMessageContent)
-def handle_image(event):
+def send_push(user_id, text):
+    """LINEにPushメッセージを送る（非同期処理用）"""
     with ApiClient(configuration) as api_client:
         line_bot_api = MessagingApi(api_client)
-        blob_api = MessagingApiBlob(api_client)
-
-        # LINEから画像を取得
-        content = blob_api.get_message_content(event.message.id)
-        image_bytes = bytes(content) if not isinstance(content, bytes) else content
-        user_id = getattr(event.source, 'user_id', 'unknown')
-
-        try:
-            # Gemini Flash で分析
-            response = google_client.models.generate_content(
-                model=GEMINI_MODEL,
-                contents=[
-                    ANALYSIS_PROMPT,
-                    genai_types.Part.from_bytes(data=image_bytes, mime_type='image/jpeg')
-                ]
-            )
-            result = response.text
-            user_states[user_id] = {'phase': 'analyzed'}
-        except Exception as e:
-            result = f"⚠️ 分析中にエラーが発生しました。もう一度写真を送ってみてください！\n（エラー: {str(e)[:100]}）"
-            user_states[user_id] = {}
-
-        line_bot_api.reply_message(
-            ReplyMessageRequest(
-                reply_token=event.reply_token,
-                messages=[TextMessage(text=result)]
+        line_bot_api.push_message(
+            PushMessageRequest(
+                to=user_id,
+                messages=[TextMessage(text=text)]
             )
         )
+
+
+def process_image(event):
+    """画像をGeminiで分析してPushで返す（バックグラウンド処理）"""
+    user_id = getattr(event.source, 'user_id', None)
+    if not user_id:
+        return
+
+    try:
+        with ApiClient(configuration) as api_client:
+            blob_api = MessagingApiBlob(api_client)
+            content = blob_api.get_message_content(event.message.id)
+            image_bytes = bytes(content) if not isinstance(content, bytes) else content
+
+        response = google_client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=[
+                ANALYSIS_PROMPT,
+                genai_types.Part.from_bytes(data=image_bytes, mime_type='image/jpeg')
+            ]
+        )
+        result = response.text
+        user_states[user_id] = {'phase': 'analyzed'}
+    except Exception as e:
+        result = f"⚠️ 分析中にエラーが発生しました。もう一度写真を送ってみてください！\n（エラー: {str(e)[:100]}）"
+        user_states[user_id] = {}
+
+    send_push(user_id, result)
+
+
+@handler.add(MessageEvent, message=ImageMessageContent)
+def handle_image(event):
+    # すぐにLINEに200を返し、処理はバックグラウンドで行う
+    t = threading.Thread(target=process_image, args=(event,))
+    t.start()
 
 
 @handler.add(MessageEvent, message=TextMessageContent)
@@ -116,7 +124,6 @@ def handle_text(event):
         line_bot_api = MessagingApi(api_client)
 
         if state.get('phase') == 'asking_last_used':
-            # 「いつ使った？」への返答を受け取った
             item = state.get('item', 'そのアイテム')
             prompt = f"""ユーザーが「{item}」を最後に使ったのは「{text}」とのことです。
 これを踏まえて、捨てる／残すの最終判断を短く明るく伝えてください。
@@ -130,7 +137,7 @@ def handle_text(event):
                     contents=prompt
                 )
                 reply = response.text
-            except Exception as e:
+            except Exception:
                 reply = "⚠️ エラーが発生しました。もう一度試してください！"
             user_states[user_id] = {}
 
